@@ -24,6 +24,7 @@ to look up additional tables when joins are needed.
 import os
 
 from google.adk.agents import Agent
+from google.adk.agents.callback_context import CallbackContext
 from google.adk.tools.agent_tool import AgentTool
 
 from .datahub_tools import (
@@ -32,6 +33,15 @@ from .datahub_tools import (
     validate_query_columns,
 )
 from .query_writer_knowledge import get_query_writer_instruction
+
+
+def _ensure_documentation_context(callback_context: CallbackContext) -> None:
+    """Seed documentation_context if root agent skipped retrieve_docs."""
+    if "documentation_context" not in callback_context.state:
+        callback_context.state["documentation_context"] = (
+            "(No documentation was retrieved. Call search_datahub and "
+            "list_datahub_schema_fields to discover table schemas.)"
+        )
 
 # NOTE: BigQuery toolset is disabled because it requires the Agent Engine
 # service account to have bigquery.dataViewer permissions on moz-fx-data-shared-prod.
@@ -66,6 +76,7 @@ query_writer_agent = Agent(
     # DataHub tools for schema validation and query validation
     tools=datahub_tools,
     output_key="generated_query",
+    before_agent_callback=_ensure_documentation_context,
 )
 
 # Wrap the agent as a tool that can be called by the root agent
