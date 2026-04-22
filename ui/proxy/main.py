@@ -3,6 +3,7 @@ Agent Engine Proxy Server
 
 A FastAPI server that proxies AG-UI protocol requests to a deployed
 Vertex AI Agent Engine, translating events between the two protocols.
+Also serves as the Slack webhook receiver when SLACK_BOT_TOKEN is configured.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from typing import Any, AsyncIterator
 import vertexai
 import firebase_admin
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request, HTTPException, Depends
+from fastapi import BackgroundTasks, FastAPI, Request, HTTPException, Depends, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from firebase_admin import auth as firebase_auth
@@ -477,6 +478,86 @@ async def handle_agent_request(
 async def health_check():
     """Health check endpoint."""
     return {"status": "healthy", "agent_engine": RESOURCE_ID}
+
+
+# =============================================================================
+# Slack integration (enabled when SLACK_BOT_TOKEN is set)
+# =============================================================================
+
+SLACK_BOT_TOKEN = os.environ.get("SLACK_BOT_TOKEN", "")
+SLACK_SIGNING_SECRET = os.environ.get("SLACK_SIGNING_SECRET", "")
+_SLACK_ENABLED = bool(SLACK_BOT_TOKEN)
+
+if _SLACK_ENABLED:
+    from slack_receiver.verification import verify_slack_signature
+    from slack_receiver.event_handler import handle_app_mention, handle_reaction_added
+
+    logger.info("Slack integration enabled")
+
+    # Track processed event IDs to deduplicate Slack retries
+    _processed_events: set[str] = set()
+    _MAX_PROCESSED_CACHE = 1000
+    _is_dev = os.environ.get("ENVIRONMENT", "prod") == "dev"
+
+    @app.post("/slack/events", response_model=None)
+    async def slack_events(
+        request: Request, background_tasks: BackgroundTasks
+    ) -> Response | dict[str, Any]:
+        """Slack Events API endpoint.
+
+        1. Verify request signature
+        2. Handle url_verification challenge
+        3. Deduplicate events (Slack retries on timeout)
+        4. Return 200 OK immediately (within 3s)
+        5. Dispatch processing to background task
+        """
+        body = await request.body()
+        timestamp = request.headers.get("X-Slack-Request-Timestamp", "")
+        signature = request.headers.get("X-Slack-Signature", "")
+
+        # Verify signature (skip in dev for local testing)
+        if not _is_dev:
+            if not verify_slack_signature(
+                SLACK_SIGNING_SECRET, timestamp, body, signature
+            ):
+                logger.warning("Invalid Slack signature")
+                return Response(status_code=401)
+
+        payload = await request.json()
+
+        # Handle URL verification challenge
+        if payload.get("type") == "url_verification":
+            return {"challenge": payload.get("challenge", "")}
+
+        # Handle event callbacks
+        if payload.get("type") == "event_callback":
+            event = payload.get("event", {})
+            event_id = payload.get("event_id", "")
+
+            # Deduplicate
+            if event_id in _processed_events:
+                logger.debug("Skipping duplicate event: %s", event_id)
+                return Response(status_code=200)
+
+            _processed_events.add(event_id)
+            # Prevent unbounded growth
+            if len(_processed_events) > _MAX_PROCESSED_CACHE:
+                _processed_events.clear()
+
+            event_type = event.get("type")
+
+            if event_type == "app_mention":
+                # Dispatch to background -- return 200 immediately for Slack's 3s deadline
+                background_tasks.add_task(
+                    handle_app_mention, event, get_agent, get_or_create_session
+                )
+
+            elif event_type == "reaction_added":
+                background_tasks.add_task(handle_reaction_added, event)
+
+        return Response(status_code=200)
+else:
+    logger.info("Slack integration disabled (SLACK_BOT_TOKEN not set)")
 
 
 if __name__ == "__main__":
